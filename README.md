@@ -1,14 +1,18 @@
 # Routines
 
-A [Mirador](https://github.com/sodre90/mirador) plugin that runs a prompt in a workspace on a schedule you set.
+A [Mirador](https://github.com/sodre90/mirador) plugin that runs a prompt in a workspace or a room on a schedule you set.
 
 ![Each run is a conversation of its own, waiting in the sidebar once it's done](screenshots/runs-in-the-sidebar.png)
 
-Each routine is a name, a profile, what the agent should do, what you want to be able to see when it ends, and when it
+In a workspace, each routine is a name, a profile, what the agent should do, what you want to be able to see when it ends, and when it
 runs: weekdays, every day, chosen days at a time, every few hours, or a cron line. It runs on the profile's model and
 effort, or on ones of its own, chosen from those the profile's agent offers. When one is due, Mirador starts a fresh
 conversation for it in the workspace, which works on the message and then waits for you like any other: a *Done* mark
-in the sidebar, a notification, a place in the phone app. Slots missed while the Mac slept come back as one run, so a
+in the sidebar, a notification, a place in the phone app.
+
+In a room (enable **Routines** in **Room Settings → Plugins**), each routine posts to the room timeline on schedule, tagging the room agents you choose—or posting a plain scheduled message with no agents tagged—so everyone in the room sees the run and its thread. The room's owner and approvers can add, edit, skip, and run routines; collaborators and members see the **Routines** tab read-only and can jump straight to any run's message in the room.
+
+Slots missed while the Mac slept come back as one run, so a
 weekday routine set for 09:00 runs once on Monday morning, not five times. A routine switched back on, or given a new
 schedule, starts from then: the slots that passed meanwhile don't run.
 

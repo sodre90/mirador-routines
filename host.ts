@@ -1,7 +1,12 @@
 import type {
   CanvasHost,
+  CanvasPluginStorage,
   PluginActivityEvent,
   PluginBackgroundContext,
+  PluginRoomAgent,
+  PluginRoomAnswerEnd,
+  PluginRoomAnswerEvent,
+  RoomTabContext,
   StartedConversation,
   WorkspaceTabContext,
 } from "./mirador/api.ts";
@@ -45,6 +50,45 @@ export interface Run {
   endedAt: number | null;
   /** Why it couldn't start, on a run that failed to. */
   problem?: string;
+}
+
+/** A routine scheduled in a room: posts to the room timeline, optionally tagging one or more of the room's agents. */
+export interface RoomRoutine {
+  id: string;
+  name: string;
+  /** The room agents this routine tags, each kept by id and last-known name; empty posts a plain scheduled message. */
+  agents: { id: string; name: string }[];
+  /** What the agent should do, or the message to post when no agent is tagged. */
+  what: string;
+  /** What the room should see when the run ends (used when tagging agent(s)). */
+  outcome: string;
+  schedule: Schedule;
+  on: boolean;
+}
+
+/** One run of a room routine, linked to the message it posted in the room. */
+export interface RoomRun {
+  routineId: string;
+  routineName: string;
+  slot: number;
+  startedAt: number;
+  messageId: string;
+  title: string;
+  status: "running" | "finished" | "failed" | "stopped";
+  endedAt: number | null;
+  problem?: string;
+  taggedAgents?: string[];
+  answers?: Record<string, PluginRoomAnswerEnd>;
+}
+
+/** A room routine as the room tab sees it. */
+export interface ShownRoomRoutine extends RoomRoutine {
+  words: string;
+  nextRun: string | null;
+  nextRunAt: number | null;
+  upcoming: number[];
+  skipped: number | null;
+  problem: string | null;
 }
 
 /** A routine as the tab sees it: with what its schedule says, when it next runs, and its slots in the coming week. */
@@ -92,15 +136,15 @@ const profileOf = (context: WorkspaceTabContext, routine: Routine) => context.pr
 
 const profileGone = (routine: Routine) => `the profile it runs on${routine.profile.name ? `, ${routine.profile.name},` : ""} is gone; edit it to choose another`;
 
-const runsIn = (context: WorkspaceTabContext) => (context.storage.get("runs") ?? []) as Run[];
-const firedIn = (context: WorkspaceTabContext) => (context.storage.get("fired") ?? {}) as Record<string, number>;
+const runsIn = (context: { storage: CanvasPluginStorage }) => (context.storage.get("runs") ?? []) as Run[];
+const firedIn = (context: { storage: CanvasPluginStorage }) => (context.storage.get("fired") ?? {}) as Record<string, number>;
 /** Each routine's slot that won't run, kept apart from the routine so the editor's Save leaves it be. */
-const skipsIn = (context: WorkspaceTabContext) => (context.storage.get("skipped") ?? {}) as Record<string, number>;
+const skipsIn = (context: { storage: CanvasPluginStorage }) => (context.storage.get("skipped") ?? {}) as Record<string, number>;
 
-const saveRoutines = (context: WorkspaceTabContext, routines: Routine[]) => context.storage.set("routines", routines);
-const saveRuns = (context: WorkspaceTabContext, runs: Run[]) => context.storage.set("runs", runs.slice(-RUNS_KEPT));
+const saveRoutines = (context: { storage: CanvasPluginStorage }, routines: Routine[]) => context.storage.set("routines", routines);
+const saveRuns = (context: { storage: CanvasPluginStorage }, runs: Run[]) => context.storage.set("runs", runs.slice(-RUNS_KEPT));
 
-function setSkip(context: WorkspaceTabContext, routineId: string, slot: number | null) {
+function setSkip(context: { storage: CanvasPluginStorage }, routineId: string, slot: number | null) {
   const { [routineId]: _, ...others } = skipsIn(context);
   context.storage.set("skipped", slot === null ? others : { ...others, [routineId]: slot });
 }
@@ -108,6 +152,15 @@ function setSkip(context: WorkspaceTabContext, routineId: string, slot: number |
 /** The message the run's conversation starts on: the work, and what should come of it. */
 export const promptFor = (routine: Routine) =>
   `${routine.what}\n\n---\nThis is a scheduled run of the routine "${routine.name}". End with ${routine.outcome.trim() || "a short page saying what you found"}.`;
+
+/** The message a room routine posts to the room timeline: tagging its agents, or plain text when tagging none. */
+export const roomPromptFor = (routine: RoomRoutine) => {
+  const what = routine.what.trim();
+  if (routine.agents.length === 0) return what;
+  const prefix = routine.agents.map(({ name }) => `@${name}`).join(" ");
+  const title = routine.name.trim() || "Untitled routine";
+  return `${prefix} ${what}\n\n---\nThis is a scheduled run of the routine "${title}". End with ${routine.outcome.trim() || "a short summary of what you found"}.`;
+};
 
 const slotWords = (slot: Date | null) => (slot === null ? null : `${slot.getDate()} ${MONTHS_ABBREVIATED[slot.getMonth()]} · ${clockWords(slot)}`);
 
@@ -118,7 +171,7 @@ function nextRunAfter(schedule: Schedule, after: Date, skipped: number | null): 
 }
 
 /** A routine whose schedule can't be read says so, and holds nothing else up. */
-function showRoutine(routine: Routine, skipped: number | null = null): ShownRoutine {
+function showRoutine<T extends { name: string; schedule: Schedule }>(routine: T, skipped: number | null = null): T & { words: string; nextRun: string | null; nextRunAt: number | null; upcoming: number[]; skipped: number | null; problem: string | null } {
   const words = describeSchedule(routine.schedule);
   const now = new Date();
   try {
@@ -139,7 +192,7 @@ function showRoutine(routine: Routine, skipped: number | null = null): ShownRout
 }
 
 /** The slot this routine is due for now, or null when it isn't or its schedule can't be read. */
-function dueSlotFor(routine: Routine, lastFired: number | null, now: Date): Date | null {
+function dueSlotFor(routine: Pick<Routine, "name" | "schedule">, lastFired: number | null, now: Date): Date | null {
   try {
     return dueSlot(routine.schedule, lastFired === null ? null : new Date(lastFired), now);
   } catch (error) {
@@ -149,7 +202,7 @@ function dueSlotFor(routine: Routine, lastFired: number | null, now: Date): Date
 }
 
 /** The slot Skip next steps over: one that came due but hasn't started yet, else the next one. */
-function slotToSkip(routine: Routine, lastFired: number | null, now: Date): Date | null {
+function slotToSkip(routine: Pick<Routine, "name" | "schedule">, lastFired: number | null, now: Date): Date | null {
   try {
     return dueSlotFor(routine, lastFired, now) ?? nextSlot(routine.schedule, now);
   } catch {
@@ -161,7 +214,7 @@ function slotToSkip(routine: Routine, lastFired: number | null, now: Date): Date
  * Whether the due slot is the one the user skipped. A skip whose slot has come, or that the Mac slept past, is used up
  * either way.
  */
-function skipsSlot(workspace: WorkspaceTabContext, routine: Routine, slot: Date): boolean {
+function skipsSlot(workspace: { storage: CanvasPluginStorage }, routine: { id: string }, slot: Date): boolean {
   const skipped = skipsIn(workspace)[routine.id];
   if (skipped === undefined || skipped > slot.getTime()) return false;
   setSkip(workspace, routine.id, null);
@@ -169,14 +222,14 @@ function skipsSlot(workspace: WorkspaceTabContext, routine: Routine, slot: Date)
 }
 
 /** Marks the slots that passed as run, so a routine switched on or given a new schedule starts from now, not with a catch-up. */
-function startFromNow(context: WorkspaceTabContext, routine: Routine) {
+function startFromNow(context: { storage: CanvasPluginStorage }, routine: Pick<Routine, "id" | "name" | "schedule">) {
   const fired = firedIn(context);
   const passed = dueSlotFor(routine, fired[routine.id] ?? null, new Date());
   if (passed !== null) context.storage.set("fired", { ...fired, [routine.id]: passed.getTime() });
 }
 
 /** Drops a skip whose slot passed without coming due, as a routine's first slot does when the Mac slept through it. */
-function dropPassedSkip(workspace: WorkspaceTabContext, routine: Routine, now: Date): boolean {
+function dropPassedSkip(workspace: { storage: CanvasPluginStorage }, routine: { id: string }, now: Date): boolean {
   const skipped = skipsIn(workspace)[routine.id];
   if (skipped === undefined || skipped > now.getTime()) return false;
   setSkip(workspace, routine.id, null);
@@ -214,8 +267,8 @@ async function startRun(context: WorkspaceTabContext, routine: Routine, slot: Da
 }
 
 /**
- * Every workspace's due routines, each started as its own conversation. The slot is saved before the conversation starts,
- * so a Mirador that restarts mid-run doesn't start the same slot again.
+ * Every workspace's and enabled room's due routines. Each slot is saved before running, so a Mirador that restarts
+ * mid-run doesn't start the same slot again.
  */
 export async function checkAll(context: PluginBackgroundContext, now = new Date()): Promise<Run[]> {
   const started: Run[] = [];
@@ -238,7 +291,120 @@ export async function checkAll(context: PluginBackgroundContext, now = new Date(
     }
     if (changedHere) workspace.changed();
   }
+  checkRooms(context, now);
   return started;
+}
+
+const roomRunsIn = (context: RoomTabContext) => (context.storage.get("runs") ?? []) as RoomRun[];
+const saveRoomRoutines = (context: RoomTabContext, routines: RoomRoutine[]) => context.storage.set("routines", routines);
+const saveRoomRuns = (context: RoomTabContext, runs: RoomRun[]) => context.storage.set("runs", runs.slice(-RUNS_KEPT));
+
+function roomRoutinesIn(context: RoomTabContext): RoomRoutine[] {
+  const saved = (context.storage.get("routines") ?? []) as RoomRoutine[];
+  const available = context.agents();
+  const routines = saved.map((routine) => ({
+    ...routine,
+    agents: (routine.agents ?? []).map((kept) => {
+      const live = available.find(({ id }) => id === kept.id);
+      return live ? { id: live.id, name: live.name } : kept;
+    }),
+  }));
+  if (JSON.stringify(routines) !== JSON.stringify(saved)) saveRoomRoutines(context, routines);
+  return routines;
+}
+
+function missingRoomAgents(context: RoomTabContext, routine: RoomRoutine): { id: string; name: string }[] {
+  const available = new Set(context.agents().map(({ id }) => id));
+  return routine.agents.filter(({ id }) => !available.has(id));
+}
+
+function agentsGone(missing: { id: string; name: string }[]): string {
+  const names = missing.map(({ name }) => name || "an agent").join(", ");
+  return missing.length === 1
+    ? `${names} is no longer in this room; edit the routine to choose another`
+    : `${names} are no longer in this room; edit the routine to choose others`;
+}
+
+function startRoomRun(context: RoomTabContext, routine: RoomRoutine, slot: Date): RoomRun {
+  const begun = { routineId: routine.id, routineName: routine.name, slot: slot.getTime(), startedAt: Date.now(), title: runTitle(routine.name, slot) };
+  const failed = (problem: string): RoomRun => {
+    console.error(`the room routine "${routine.name}" couldn't start: ${problem}`);
+    return { ...begun, messageId: "", status: "failed", endedAt: Date.now(), problem };
+  };
+  if (!routine.what.trim()) return failed("write what the routine should post or ask");
+  const missing = missingRoomAgents(context, routine);
+  if (missing.length > 0) return failed(agentsGone(missing));
+  const liveById = new Map<string, PluginRoomAgent>(context.agents().map((agent) => [agent.id, agent]));
+  const refreshed: RoomRoutine = {
+    ...routine,
+    agents: routine.agents.map(({ id, name }) => ({ id, name: liveById.get(id)?.name ?? name })),
+  };
+  try {
+    const tags = refreshed.agents.map(({ id }) => id);
+    const posted = context.postMessage({ text: roomPromptFor(refreshed), tags });
+    if (tags.length === 0) return { ...begun, messageId: posted.id, status: "finished", endedAt: posted.at };
+    return { ...begun, messageId: posted.id, status: "running", endedAt: null, taggedAgents: tags, answers: {} };
+  } catch (error) {
+    return failed(error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** Every enabled room's due routines, each posted to the room timeline. */
+export function checkRooms(context: PluginBackgroundContext, now = new Date()): RoomRun[] {
+  if (!context.rooms || !context.inRoom) return [];
+  const started: RoomRun[] = [];
+  for (const { id } of context.rooms()) {
+    const room = context.inRoom(id);
+    let changedHere = false;
+    for (const routine of roomRoutinesIn(room)) {
+      if (!routine.on) continue;
+      const slot = dueSlotFor(routine, firedIn(room)[routine.id] ?? null, now);
+      if (!slot) {
+        if (dropPassedSkip(room, routine, now)) changedHere = true;
+        continue;
+      }
+      room.storage.set("fired", { ...firedIn(room), [routine.id]: slot.getTime() });
+      changedHere = true;
+      if (skipsSlot(room, routine, slot)) continue;
+      const run = startRoomRun(room, routine, slot);
+      saveRoomRuns(room, [...roomRunsIn(room), run]);
+      started.push(run);
+    }
+    if (changedHere) room.changed();
+  }
+  return started;
+}
+
+const ANSWER_PROBLEM: Record<Exclude<PluginRoomAnswerEnd, "finished">, string> = {
+  stopped: "stopped",
+  failed: "failed",
+  declined: "was declined",
+  away: "was away",
+  refused: "refused the task",
+  "taken-out": "was taken out of the room",
+};
+
+/** Updates a room routine run once its tagged agent(s) post their answer(s) in the room. */
+export function tellRoomRunAnswered(event: PluginRoomAnswerEvent, context: RoomTabContext) {
+  const runs = roomRunsIn(context);
+  if (!runs.some((run) => run.messageId === event.messageId && run.status === "running")) return;
+  const agentNames = new Map(context.agents().map(({ id, name }) => [id, name]));
+  const updated = runs.map((run): RoomRun => {
+    if (run.messageId !== event.messageId || run.status !== "running") return run;
+    const answers = { ...(run.answers ?? {}), [event.agentId]: event.ended };
+    const expected = run.taggedAgents && run.taggedAgents.length > 0 ? run.taggedAgents : [event.agentId];
+    if (!expected.every((agentId) => agentId in answers)) return { ...run, answers };
+    const endings = expected.map((agentId) => ({ agentId, ended: answers[agentId]! }));
+    const notFinished = endings.filter(({ ended }) => ended !== "finished");
+    if (notFinished.length === 0) return { ...run, answers, status: "finished", endedAt: event.at };
+    const allStopped = notFinished.every(({ ended }) => ended === "stopped");
+    const problem = notFinished
+      .map(({ agentId, ended }) => `${agentNames.get(agentId) ?? "Agent"} ${ANSWER_PROBLEM[ended as Exclude<PluginRoomAnswerEnd, "finished">]}`)
+      .join("; ");
+    return { ...run, answers, status: allStopped ? "stopped" : "failed", endedAt: event.at, ...(allStopped ? {} : { problem }) };
+  });
+  saveRoomRuns(context, updated);
+  context.changed();
 }
 
 /** The run whose conversation ended takes its status, so the tab says what came of it. */
@@ -264,6 +430,15 @@ export function watchWorkspaces(context: PluginBackgroundContext) {
     if (!runs.some((run) => run.status === "running")) continue;
     saveRuns(workspace, runs.map((run) => (run.status === "running" ? { ...run, status: "stopped", endedAt: null } : run)));
     workspace.changed();
+  }
+  if (context.rooms && context.inRoom) {
+    for (const { id } of context.rooms()) {
+      const room = context.inRoom(id);
+      const runs = roomRunsIn(room);
+      if (!runs.some((run) => run.status === "running")) continue;
+      saveRoomRuns(room, runs.map((run) => (run.status === "running" ? { ...run, status: "stopped", endedAt: null } : run)));
+      room.changed();
+    }
   }
 }
 
@@ -343,7 +518,7 @@ const tabAction = {
         return null;
       case "toggle": {
         const switchedOn = routinesIn(context).find((each) => each.id === asked.id && !each.on);
-        if (switchedOn) startFromNow(context, { ...switchedOn, on: true });
+        if (switchedOn) startFromNow(context, switchedOn);
         saveRoutines(context, routinesIn(context).map((each) => (each.id === asked.id ? { ...each, on: !each.on } : each)));
         setSkip(context, asked.id, null);
         context.changed();
@@ -374,10 +549,113 @@ const tabAction = {
   },
 };
 
+const blankRoomRoutine = (): RoomRoutine => ({
+  id: crypto.randomUUID(),
+  name: "",
+  agents: [],
+  what: "",
+  outcome: "",
+  schedule: { kind: "weekdays", time: "09:00" },
+  on: true,
+});
+
+function shownRoomIn(context: RoomTabContext, routine: RoomRoutine): ShownRoomRoutine {
+  const shown = showRoutine(routine, skipsIn(context)[routine.id] ?? null);
+  const missing = missingRoomAgents(context, routine);
+  return missing.length === 0 ? shown : { ...shown, problem: shown.problem ?? agentsGone(missing) };
+}
+
+const roomTabState = (context: RoomTabContext) => ({
+  kind: "room" as const,
+  room: context.room.name,
+  routines: roomRoutinesIn(context).map((routine) => shownRoomIn(context, routine)),
+  runs: roomRunsIn(context).slice().reverse(),
+  agents: context.agents(),
+});
+
+type RoomTabAction =
+  | { kind: "new" }
+  | { kind: "describe"; schedule: Schedule }
+  | { kind: "save"; routine: RoomRoutine }
+  | { kind: "delete"; id: string }
+  | { kind: "toggle"; id: string }
+  | { kind: "runNow"; id: string }
+  | { kind: "skipNext"; id: string }
+  | { kind: "dontSkip"; id: string };
+
+const ownRoomFields = ({ id, name, agents, what, outcome, schedule, on }: RoomRoutine): RoomRoutine => ({ id, name, agents, what, outcome, schedule, on });
+
+function roomRoutineIn(context: RoomTabContext, id: string): RoomRoutine {
+  const routine = roomRoutinesIn(context).find((each) => each.id === id);
+  if (!routine) throw new Error("That routine is not in this room any more.");
+  return routine;
+}
+
+const roomTabAction = {
+  state: roomTabState,
+  action(action: unknown, context: RoomTabContext) {
+    const asked = action as RoomTabAction;
+    switch (asked.kind) {
+      case "new":
+        return blankRoomRoutine();
+      case "describe":
+        return showRoutine({ ...blankRoomRoutine(), schedule: asked.schedule });
+      case "save": {
+        if (!asked.routine.what.trim()) throw new Error("Write what the routine should post or ask.");
+        const available = new Map(context.agents().map((agent) => [agent.id, agent]));
+        const chosenAgents = (asked.routine.agents ?? []).map(({ id }) => {
+          const found = available.get(id);
+          if (!found) throw new Error("One of the chosen agents is no longer in this room.");
+          return { id: found.id, name: found.name };
+        });
+        const routine = ownRoomFields({ ...asked.routine, agents: chosenAgents });
+        const routines = roomRoutinesIn(context);
+        const before = routines.find((each) => each.id === routine.id);
+        const rescheduled = before !== undefined && !sameSchedule(before.schedule, routine.schedule);
+        if (rescheduled) setSkip(context, routine.id, null);
+        if (routine.on && (rescheduled || before?.on === false)) startFromNow(context, routine);
+        saveRoomRoutines(context, before ? routines.map((each) => (each.id === routine.id ? routine : each)) : [routine, ...routines]);
+        context.changed();
+        return shownRoomIn(context, routine);
+      }
+      case "delete":
+        saveRoomRoutines(context, roomRoutinesIn(context).filter((each) => each.id !== asked.id));
+        setSkip(context, asked.id, null);
+        context.changed();
+        return null;
+      case "toggle": {
+        const switchedOn = roomRoutinesIn(context).find((each) => each.id === asked.id && !each.on);
+        if (switchedOn) startFromNow(context, switchedOn);
+        saveRoomRoutines(context, roomRoutinesIn(context).map((each) => (each.id === asked.id ? { ...each, on: !each.on } : each)));
+        setSkip(context, asked.id, null);
+        context.changed();
+        return null;
+      }
+      case "skipNext": {
+        const slot = slotToSkip(roomRoutineIn(context, asked.id), firedIn(context)[asked.id] ?? null, new Date());
+        if (slot === null) return null;
+        setSkip(context, asked.id, slot.getTime());
+        context.changed();
+        return slot.getTime();
+      }
+      case "dontSkip":
+        setSkip(context, asked.id, null);
+        context.changed();
+        return null;
+      case "runNow": {
+        const routine = roomRoutineIn(context, asked.id);
+        const run = startRoomRun(context, routine, new Date());
+        saveRoomRuns(context, [...roomRunsIn(context), run]);
+        context.changed();
+        return run;
+      }
+    }
+  },
+};
+
 /**
- * Routines: jobs a workspace runs on its own. Each is a prompt, what should come of it, a profile to run on, with a
- * model and effort of its own if chosen, and a schedule. When one is due, Mirador starts a fresh conversation for it, which waits for you and notifies you as any
- * other conversation would, unless its next slot was skipped. Slots missed while the Mac slept come back as one run.
+ * Routines: jobs a workspace or room runs on its own. In a workspace, each starts a fresh conversation on a profile;
+ * in a room, each posts to the room timeline tagging its chosen room agents (or posts a plain scheduled message).
  */
 const host: CanvasHost = {
   items: {},
@@ -393,7 +671,12 @@ const host: CanvasHost = {
     tellRunEnded(event);
   },
 
+  roomAnswer(event, context) {
+    tellRoomRunAnswered(event, context);
+  },
+
   workspaceTab: tabAction,
+  roomTab: roomTabAction,
 };
 
 export default host;

@@ -8,7 +8,7 @@
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { addWorkspace, createProfile, openProfiles, openProfileTab, signIn, untilFramePainted } from "./helpers.ts";
+import { addWorkspace, createProfile, createRoom, openProfiles, openProfileTab, openRoomSettings, signIn, untilFramePainted } from "./helpers.ts";
 import { TestHost, writeBunProgram } from "./test-host.ts";
 
 const PLUGIN = process.env.MIRADOR_ROUTINES_PLUGIN ?? import.meta.dirname;
@@ -238,4 +238,83 @@ test("the Routines tab draws the workspace's routines, edits one, and runs it no
     await expect(page).not.toHaveURL(before);
     await expect(page.locator(".timeline:visible .message.user", { hasText: "Read the newest e2e results." })).toBeVisible();
   });
+});
+
+test("in a room, Routines posts to the timeline tagging room agents, tracks answers, jumps to runs, and gives members a read-only view", async ({ page, browser }) => {
+  const ava = host.admitPerson("Ava");
+  const mia = host.admitPerson("Mia");
+  const gus = host.admitPerson("Gus");
+
+  await signIn(page, host);
+  const profiles = await createProfile(page, "Builder", "", "", "opencode");
+  await profiles.getByRole("button", { name: "Close" }).click();
+  await createRoom(page, "Standup", ["Builder"]);
+
+  for (const [person, role] of [["Ava", "Approver"], ["Mia", "Member"], ["Gus", "Guest"]] as const) {
+    const people = await openRoomSettings(page, "Standup", "People");
+    await people.getByRole("combobox", { name: "Add someone you let in before" }).selectOption({ label: person });
+    await people.getByLabel(`Role of ${person}`).selectOption({ label: role });
+    await expect(people.getByLabel(`Role of ${person}`)).toHaveValue(role.toLowerCase());
+    await people.getByRole("button", { name: "Close" }).click();
+  }
+
+  const settings = await openRoomSettings(page, "Standup", "Plugins");
+  await settings.getByRole("switch", { name: "Use Routines in this room" }).click();
+  await expect(settings.getByRole("switch", { name: "Use Routines in this room" })).toBeChecked();
+  await settings.getByRole("button", { name: "Close" }).click();
+
+  const roomTab = (p: Page) => p.frameLocator(".canvas-panel:visible .canvas-frame.room-tab iframe");
+  await tabToggle(page).click();
+  await untilFramePainted(page, page.locator(".canvas-panel:visible .canvas-frame.room-tab iframe"));
+  await expect(roomTab(page).getByText("Nothing runs in this room yet.")).toBeVisible();
+
+  await roomTab(page).getByRole("button", { name: "New routine" }).click();
+  await roomTab(page).locator('[name="name"]').fill("Morning room check");
+  await roomTab(page).locator('[name="what"]').fill("SAY Room standup complete");
+  await roomTab(page).locator('[name="outcome"]').fill("a short summary");
+  await roomTab(page).getByRole("button", { name: "Save routine" }).click();
+  await expect(roomTab(page).locator(".routine-list h3", { hasText: "Morning room check" })).toBeVisible();
+
+  await roomTab(page).getByRole("button", { name: "Run now" }).click();
+  const posted = page.locator(".room-timeline .room-entry").filter({ hasText: "Room standup complete" });
+  await expect(posted).toBeVisible();
+  await expect(posted.locator(".author .room-role-label")).toHaveText("Routines");
+  await expect(roomTab(page).locator(".run-list .status").first()).toHaveText("done", { timeout: 20_000 });
+
+  await roomTab(page).locator(".run-list li button").first().click();
+  await expect(posted).toHaveClass(/highlighted/);
+
+  const openAs = async (cookie: ReturnType<TestHost["admitPerson"]>["cookie"]) => {
+    const context = await browser.newContext();
+    await context.addCookies([cookie]);
+    const p = await context.newPage();
+    await p.goto(host.origin);
+    await p.locator(".sidebar .rooms .room-card-name", { hasText: "Standup" }).click();
+    await expect(p.getByRole("heading", { name: "# Standup" })).toBeVisible();
+    return { context, page: p };
+  };
+
+  const asAva = await openAs(ava.cookie);
+  const asMia = await openAs(mia.cookie);
+  const asGus = await openAs(gus.cookie);
+  try {
+    // Approver can edit and run
+    await tabToggle(asAva.page).click();
+    await expect(roomTab(asAva.page).getByRole("button", { name: "Run now" })).toBeVisible();
+
+    // Member sees read-only view
+    await tabToggle(asMia.page).click();
+    await expect(roomTab(asMia.page).locator(".pill.readonly")).toHaveText("View only");
+    await expect(roomTab(asMia.page).getByRole("button", { name: "Run now" })).toHaveCount(0);
+    await expect(roomTab(asMia.page).getByRole("button", { name: "New routine" })).toHaveCount(0);
+    await roomTab(asMia.page).locator(".run-list li button").first().click();
+    await expect(asMia.page.locator(".room-timeline .room-entry.highlighted")).toHaveCount(1);
+
+    // Guest does not see Routines tab
+    await expect(tabToggle(asGus.page)).toHaveCount(0);
+  } finally {
+    await asAva.context.close();
+    await asMia.context.close();
+    await asGus.context.close();
+  }
 });

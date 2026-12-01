@@ -291,14 +291,77 @@ export interface ProfileChoices {
   efforts: { id: string; name: string }[];
 }
 
-/** What a plugin's background work reaches: the workspaces, each as its tab would. Plugin API 11 brought it. */
+/** What a plugin's background work reaches: the workspaces and enabled rooms, each as its tab would. Plugin API 11 brought it; API 27 added rooms. */
 export interface PluginBackgroundContext {
   /** The workspaces open in Mirador now. */
   workspaces(): PluginWorkspace[];
   /** A workspace's context, as its tab gets it; throws for one that isn't open. */
   inWorkspace(workspaceId: string): WorkspaceTabContext;
-  /** What the plugin keeps across workspaces, as a window's storage. */
+  /** The rooms where this plugin is enabled now. Plugin API 27 brought it. */
+  rooms?(): PluginRoom[];
+  /** A room's context, as its tab gets it; throws when the room isn't there or doesn't have this plugin enabled. Plugin API 27 brought it. */
+  inRoom?(roomId: string): RoomTabContext;
+  /** What the plugin keeps across workspaces and rooms, as a window's storage. */
   storage: CanvasPluginStorage;
+}
+
+/** A room where a plugin is enabled, for its room tab and background work. Plugin API 27 brought it. */
+export interface PluginRoom {
+  id: string;
+  name: string;
+  workspace: PluginWorkspace;
+}
+
+/** An agent currently in a room (either a host profile or a member's brought agent). Plugin API 27 brought it. */
+export interface PluginRoomAgent {
+  id: string;
+  name: string;
+  agent: string;
+  brought: boolean;
+  here: boolean;
+}
+
+/** A message a plugin posts of its own into a room, optionally tagging one or more of the room's agents. Plugin API 27 brought it. */
+export interface RoomPluginPost {
+  text: string;
+  tags?: string[];
+}
+
+/** The message a plugin posted into a room. Plugin API 27 brought it. */
+export interface PostedRoomMessage {
+  id: string;
+  roomId: string;
+  at: number;
+}
+
+/** How a room agent's answer to a message ended: finished, or why it did not. Plugin API 27 brought it. */
+export type PluginRoomAnswerEnd = "finished" | "stopped" | "failed" | "declined" | "away" | "refused" | "taken-out";
+
+/** An agent's answer in a room where this plugin is enabled, as it posts. Plugin API 27 brought it. */
+export interface PluginRoomAnswerEvent {
+  roomId: string;
+  messageId: string;
+  answerId: string;
+  agentId: string;
+  ended: PluginRoomAnswerEnd;
+  at: number;
+}
+
+/** What a plugin's room tab and room background work reach. Plugin API 27 brought it. */
+export interface RoomTabContext {
+  room: PluginRoom;
+  storage: CanvasPluginStorage;
+  sharedStorage: CanvasPluginStorage;
+  changed(): void;
+  agents(): PluginRoomAgent[];
+  postMessage(post: RoomPluginPost): PostedRoomMessage;
+}
+
+/** A tab of the plugin's in each room where it is enabled. Plugin API 27 brought it. */
+export interface RoomTab<State = unknown> {
+  shows?(context: RoomTabContext): boolean | Promise<boolean>;
+  state(context: RoomTabContext): State | Promise<State>;
+  action?(action: unknown, context: RoomTabContext): unknown;
 }
 
 /**
@@ -376,9 +439,12 @@ export interface CanvasHost<Data = unknown> {
   guidanceFor?(profileSetting: (id: string) => string | null): { instructions?: string; often?: string } | null;
   /** Every conversation's activity, as it happens. It runs after the event, never holding up the agent. */
   activity?(event: PluginActivityEvent, context: PluginActivityContext): void | Promise<void>;
+  /** An agent's answer in a room where this plugin is enabled, as it posts. Plugin API 27 brought it. */
+  roomAnswer?(event: PluginRoomAnswerEvent, context: RoomTabContext): void | Promise<void>;
   /** A window of the plugin's own, which the user opens from the palette. */
   window?: PluginWindow;
   workspaceTab?: WorkspaceTab;
+  roomTab?: RoomTab;
   /**
    * Once, as Mirador starts, after it has picked up the conversations it was running: work the plugin does on its own,
    * such as starting a routine's conversation when it is due, with timers of its own. What it throws is logged. Plugin API

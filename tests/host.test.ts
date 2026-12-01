@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, setSystemTime } from "bun:test";
-import host, { checkAll, promptFor, watchWorkspaces, type Routine, type Run, type ShownRoutine } from "../host.ts";
-import type { PluginActivityEvent, PluginBackgroundContext, StartedConversation, WorkspaceConversationStart, WorkspaceTabContext } from "../mirador/api.ts";
+import host, { checkAll, checkRooms, promptFor, roomPromptFor, tellRoomRunAnswered, watchWorkspaces, type RoomRoutine, type RoomRun, type Routine, type Run, type ShownRoomRoutine, type ShownRoutine } from "../host.ts";
+import type { PluginActivityEvent, PluginBackgroundContext, PluginRoomAgent, RoomPluginPost, RoomTabContext, StartedConversation, WorkspaceConversationStart, WorkspaceTabContext } from "../mirador/api.ts";
 import { runTitle, type Schedule } from "../schedule.ts";
 
 /** A workspace's storage as a plain object, so a test can see what the plugin kept. */
@@ -442,4 +442,131 @@ test("a run's message says what to do, what should come of it, and that it is a 
     "Read the newest e2e results\n\n---\nThis is a scheduled run of the routine \"Check e2e results\". End with a page listing what failed and why.",
   );
   expect(promptFor(routine({ id: "r1", outcome: "  " }))).toContain("End with a short page saying what you found.");
+});
+
+describe("room routines", () => {
+  interface FakeRoom {
+    id: string;
+    name: string;
+    kept: Record<string, unknown>;
+    posted: RoomPluginPost[];
+    agents: PluginRoomAgent[];
+    refreshes: number;
+  }
+
+  function fakeRoomContext(rooms: { id: string; name: string; routines?: RoomRoutine[]; fired?: Record<string, number>; runs?: RoomRun[]; agents?: PluginRoomAgent[] }[]) {
+    const made: FakeRoom[] = [];
+    const contexts = new Map<string, RoomTabContext>();
+    for (const { id, name, routines = [], fired = {}, runs = [], agents = [{ id: "p1", name: "Builder", agent: "claude", brought: false, here: true }, { id: "b1", name: "Coder (Mia)", agent: "opencode", brought: true, here: true }] } of rooms) {
+      const storage = storageOf({ routines, fired, runs });
+      const room: FakeRoom = { id, name, kept: storage.kept, posted: [], agents, refreshes: 0 };
+      made.push(room);
+      contexts.set(id, {
+        room: { id, name, workspace: { id: "w1", name: "App", folder: "/tmp/app" } },
+        storage,
+        sharedStorage: storage,
+        changed: () => room.refreshes++,
+        agents: () => room.agents,
+        postMessage: (post) => {
+          room.posted.push(post);
+          return { id: `m-${room.posted.length}`, roomId: id, at: Date.now() };
+        },
+      });
+    }
+    const shared = storageOf();
+    const context: PluginBackgroundContext = {
+      workspaces: () => [],
+      inWorkspace: () => {
+        throw new Error("none");
+      },
+      rooms: () => [...contexts.values()].map((each) => each.room),
+      inRoom: (roomId) => {
+        const found = contexts.get(roomId);
+        if (!found) throw new Error(`No room ${roomId}`);
+        return found;
+      },
+      storage: shared,
+    };
+    return { context, rooms: made, roomContext: (id: string) => contexts.get(id)! };
+  }
+
+  const roomRoutine = (over: Partial<RoomRoutine> & { id: string }): RoomRoutine => ({
+    id: over.id,
+    name: over.name ?? "Daily standup",
+    agents: over.agents ?? [{ id: "p1", name: "Builder" }],
+    what: over.what ?? "Check failing builds and open PRs",
+    outcome: over.outcome ?? "a short summary for the room",
+    schedule: over.schedule ?? ({ kind: "weekdays", time: "09:00" } as Schedule),
+    on: over.on ?? true,
+  });
+
+  test("posts to the room tagging its agents when due, and finishes when all tagged agents answer", () => {
+    const r = roomRoutine({ id: "rr1", agents: [{ id: "p1", name: "Builder" }, { id: "b1", name: "Coder (Mia)" }] });
+    const fake = fakeRoomContext([{ id: "room-1", name: "Studio", routines: [r] }]);
+    const started = checkRooms(fake.context, at(12, 9));
+    expect(started).toHaveLength(1);
+    expect(started[0]!.status).toBe("running");
+    expect(started[0]!.messageId).toBe("m-1");
+    expect(fake.rooms[0]!.posted).toEqual([{ text: roomPromptFor(r), tags: ["p1", "b1"] }]);
+    expect(fake.rooms[0]!.posted[0]!.text).toStartWith("@Builder @Coder (Mia) Check failing builds");
+
+    const ctx = fake.roomContext("room-1");
+    tellRoomRunAnswered({ roomId: "room-1", messageId: "m-1", answerId: "a-1", agentId: "p1", ended: "finished", at: at(12, 9, 2).getTime() }, ctx);
+    expect((fake.rooms[0]!.kept["runs"] as RoomRun[])[0]!.status).toBe("running");
+
+    tellRoomRunAnswered({ roomId: "room-1", messageId: "m-1", answerId: "a-2", agentId: "b1", ended: "finished", at: at(12, 9, 3).getTime() }, ctx);
+    expect((fake.rooms[0]!.kept["runs"] as RoomRun[])[0]!.status).toBe("finished");
+    expect((fake.rooms[0]!.kept["runs"] as RoomRun[])[0]!.endedAt).toBe(at(12, 9, 3).getTime());
+  });
+
+  test("a plain room routine with no agents finishes immediately and posts plain text", () => {
+    const r = roomRoutine({ id: "rr-plain", name: "Standup reminder", agents: [], what: "Time for standup everyone!" });
+    const fake = fakeRoomContext([{ id: "room-1", name: "Studio", routines: [r] }]);
+    const started = checkRooms(fake.context, at(12, 9));
+    expect(started[0]!.status).toBe("finished");
+    expect(fake.rooms[0]!.posted).toEqual([{ text: "Time for standup everyone!", tags: [] }]);
+  });
+
+  test("marks a room run failed with the agent's ending when an agent is away or fails", () => {
+    const r = roomRoutine({ id: "rr-away", agents: [{ id: "b1", name: "Coder (Mia)" }] });
+    const fake = fakeRoomContext([{ id: "room-1", name: "Studio", routines: [r] }]);
+    checkRooms(fake.context, at(12, 9));
+    tellRoomRunAnswered({ roomId: "room-1", messageId: "m-1", answerId: "a-1", agentId: "b1", ended: "away", at: at(12, 9, 1).getTime() }, fake.roomContext("room-1"));
+    const run = (fake.rooms[0]!.kept["runs"] as RoomRun[])[0]!;
+    expect(run.status).toBe("failed");
+    expect(run.problem).toContain("Coder (Mia) was away");
+  });
+
+  test("flags a removed room agent and supports roomTab CRUD + runNow + skipNext", () => {
+    setSystemTime(at(12, 8, 30));
+    const fake = fakeRoomContext([{ id: "room-1", name: "Studio" }]);
+    const ctx = fake.roomContext("room-1");
+
+    const blank = host.roomTab!.action!({ kind: "new" }, ctx) as RoomRoutine;
+    const saved = host.roomTab!.action!(
+      { kind: "save", routine: { ...blank, name: "Triage", agents: [{ id: "p1", name: "Builder" }], what: "Triage bugs", outcome: "list" } },
+      ctx,
+    ) as ShownRoomRoutine;
+    expect(saved.name).toBe("Triage");
+    expect(saved.problem).toBeNull();
+
+    const run = host.roomTab!.action!({ kind: "runNow", id: saved.id }, ctx) as RoomRun;
+    expect(run.messageId).toBe("m-1");
+    expect(run.status).toBe("running");
+
+    // Skip next & undo skip
+    const skippedSlot = host.roomTab!.action!({ kind: "skipNext", id: saved.id }, ctx);
+    expect(skippedSlot).toBe(at(12, 9).getTime());
+    host.roomTab!.action!({ kind: "dontSkip", id: saved.id }, ctx);
+
+    // Removing the agent flags the routine in tab state
+    fake.rooms[0]!.agents = [];
+    const tabState = host.roomTab!.state(ctx) as { routines: ShownRoomRoutine[] };
+    expect(tabState.routines[0]!.problem).toContain("Builder is no longer in this room");
+
+    // Restart marks leftover running room runs as stopped
+    watchWorkspaces(fake.context);
+    expect((fake.rooms[0]!.kept["runs"] as RoomRun[])[0]!.status).toBe("stopped");
+    setSystemTime();
+  });
 });

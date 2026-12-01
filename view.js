@@ -43,9 +43,33 @@ const TEMPLATES = [
   },
 ];
 
-const opensConversations = typeof window.mirador.openConversation === "function";
+const ROOM_TEMPLATES = [
+  {
+    name: "Daily standup check",
+    what: "Check open pull requests, failing checks, and anything blocking the team today.",
+    outcome: "a short status update with links and who needs to weigh in.",
+    schedule: { kind: "weekdays", time: "09:00" },
+  },
+  {
+    name: "Nightly e2e check",
+    what: "Run the e2e suite on main and investigate any failures.",
+    outcome: "a short summary of what failed and why.",
+    schedule: { kind: "daily", time: "02:30" },
+  },
+  {
+    name: "Weekly triage",
+    what: "Review issues and pull requests opened this week and highlight what needs attention.",
+    outcome: "a prioritized list for the room.",
+    schedule: { kind: "days", days: [1, 4], time: "10:00" },
+  },
+];
 
-let state = { routines: [], runs: [], profiles: [] };
+const inRoom = window.mirador.place === "room-tab";
+const readOnly = inRoom && window.mirador.readOnly === true;
+const opensConversations = !inRoom && typeof window.mirador.openConversation === "function";
+const opensRoomMessages = inRoom && typeof window.mirador.openRoomMessage === "function";
+
+let state = { routines: [], runs: [], profiles: [], agents: [] };
 /** The routine being written, and the editor's own node, which outlives every drawing of the page until it closes. */
 let editing = null;
 let drawnDay = null;
@@ -100,7 +124,10 @@ const send = (action) =>
     (answer) => (say(""), answer),
     (error) => say(error.message, true),
   );
-const openConversation = (run) => window.mirador.openConversation(run.conversationId).catch((error) => say(error.message, true));
+const canOpenRun = (run) => (inRoom ? opensRoomMessages && Boolean(run.messageId) : opensConversations && Boolean(run.conversationId));
+const openRunHint = inRoom ? "Jump to its message in the room" : "Open its conversation";
+const openRun = (run) =>
+  (inRoom ? window.mirador.openRoomMessage(run.messageId) : window.mirador.openConversation(run.conversationId)).catch((error) => say(error.message, true));
 
 const pad = (number) => String(number).padStart(2, "0");
 const clock = (time) => `${pad(new Date(time).getHours())}:${pad(new Date(time).getMinutes())}`;
@@ -167,10 +194,10 @@ function weekAround(now) {
 
 const runsOf = (routine) => state.runs.filter((run) => run.routineId === routine.id);
 
-/** A run as something to click when its conversation can be opened, and as plain marks where it can't. */
+/** A run as something to click when its conversation or room message can be opened, and as plain marks where it can't. */
 function runControl(run, tag, attributes, ...children) {
-  if (!opensConversations || !run.conversationId) return el(tag === "button" ? "span" : tag, attributes, ...children);
-  return el("button", { ...attributes, type: "button", onclick: () => openConversation(run) }, ...children);
+  if (!canOpenRun(run)) return el(tag === "button" ? "span" : tag, attributes, ...children);
+  return el("button", { ...attributes, type: "button", onclick: () => openRun(run) }, ...children);
 }
 
 function runDot(run, at, moved) {
@@ -178,7 +205,7 @@ function runDot(run, at, moved) {
   return runControl(run, "button", {
     class: `dot ${run.status}${moved.has(runKey(run)) ? " fresh" : ""}`,
     style: at ? `--x:${at(run.startedAt)}` : null,
-    "data-hint": opensConversations && run.conversationId ? `${hint} — open its conversation` : hint,
+    "data-hint": canOpenRun(run) ? `${hint} — ${openRunHint.toLowerCase()}` : hint,
     "aria-label": hint,
   });
 }
@@ -196,7 +223,7 @@ function lane(routine, week, moved) {
   return el(
     "div",
     { class: ["lane", routine.on ? "" : "off", routine.problem ? "broken" : "", coming.length > DENSE_LANE ? "dense" : ""].filter(Boolean).join(" ") },
-    el("button", { class: "lane-name", type: "button", onclick: () => showCard(routine.id), "data-hint": routine.problem ?? `${routine.words} · on ${routine.profile.name}` }, name),
+    el("button", { class: "lane-name", type: "button", onclick: () => showCard(routine.id), "data-hint": routine.problem ?? `${routine.words} · ${runsOnWords(routine)}` }, name),
     el(
       "div",
       { class: "track" },
@@ -246,6 +273,7 @@ function nextUp() {
   const due = state.routines.filter((routine) => routine.on && routine.nextRunAt !== null && !routine.problem).sort((a, b) => a.nextRunAt - b.nextRunAt)[0];
   const working = state.runs.filter((run) => run.status === "running");
   return [
+    readOnly ? el("span", { class: "pill readonly", "data-hint": "Only the room's owner and approvers can add, edit, or run routines" }, "View only") : null,
     working.length > 0
       ? el("span", { class: "pill working" }, el("i", { class: "live" }), working.length === 1 ? `${working[0].routineName} is working` : `${working.length} runs working`)
       : null,
@@ -282,10 +310,10 @@ function runNowButton(routine) {
     {
       class: "btn go",
       type: "button",
-      "data-hint": `Start a conversation on ${routine.profile.name} now`,
+      "data-hint": inRoom ? "Post this routine in the room now" : `Start a conversation on ${routine.profile.name} now`,
       onclick: () => {
         button.disabled = true;
-        button.lastChild.textContent = "Starting…";
+        button.lastChild.textContent = inRoom ? "Posting…" : "Starting…";
         send({ kind: "runNow", id: routine.id }).then((run) => {
           if (run) return;
           button.disabled = false;
@@ -344,19 +372,26 @@ function card(routine, moved) {
     { class: [routine.on ? "" : "off", routineSaved === routine.id ? "flash" : ""].filter(Boolean).join(" "), "data-id": routine.id },
     el(
       "div",
-      { class: "card" },
-      el("button", {
-        class: "switch",
-        type: "button",
-        role: "switch",
-        "aria-checked": String(routine.on),
-        "aria-label": routine.on ? "Switch off" : "Switch on",
-        "data-hint": routine.on ? "On: runs on its schedule. Switch off" : "Off: doesn't run. Switch on",
-        onclick: (event) => {
-          event.currentTarget.setAttribute("aria-checked", String(!routine.on));
-          send({ kind: "toggle", id: routine.id });
-        },
-      }),
+      { class: readOnly ? "card readonly" : "card" },
+      readOnly
+        ? el("span", {
+            class: "ro-state",
+            "data-on": String(routine.on),
+            "data-hint": routine.on ? "On: runs on its schedule" : "Off: switched off",
+            "aria-label": routine.on ? "On" : "Off",
+          })
+        : el("button", {
+            class: "switch",
+            type: "button",
+            role: "switch",
+            "aria-checked": String(routine.on),
+            "aria-label": routine.on ? "Switch off" : "Switch on",
+            "data-hint": routine.on ? "On: runs on its schedule. Switch off" : "Off: doesn't run. Switch on",
+            onclick: (event) => {
+              event.currentTarget.setAttribute("aria-checked", String(!routine.on));
+              send({ kind: "toggle", id: routine.id });
+            },
+          }),
       el(
         "div",
         { class: "about" },
@@ -365,12 +400,19 @@ function card(routine, moved) {
         el("p", { class: "what", text: routine.what.split("\n")[0] }),
         history.length > 0 ? el("div", { class: "history", "aria-label": "Last runs" }, ...history.map((run) => runDot(run, null, moved))) : null,
       ),
-      el("div", { class: "row-buttons" }, runNowButton(routine), canSkip(routine) ? skipButton(routine) : null, el("button", { class: "btn", type: "button", onclick: () => openEditor(routine) }, "Edit"), deleteButton(routine)),
+      readOnly
+        ? null
+        : el("div", { class: "row-buttons" }, runNowButton(routine), canSkip(routine) ? skipButton(routine) : null, el("button", { class: "btn", type: "button", onclick: () => openEditor(routine) }, "Edit"), deleteButton(routine)),
     ),
   );
 }
 
-const runsOnWords = (routine) => [routine.profile.name || "no profile", routine.model?.name, routine.effort?.name].filter(Boolean).join(" · ");
+const runsOnWords = (routine) =>
+  inRoom
+    ? routine.agents?.length
+      ? routine.agents.map((agent) => `@${agent.name}`).join(", ")
+      : "Room message"
+    : [routine.profile.name || "no profile", routine.model?.name, routine.effort?.name].filter(Boolean).join(" · ");
 
 /** What each profile's agent offers, asked once while the page lives; one that didn't answer is asked again the next time. */
 const offeredBy = new Map();
@@ -483,18 +525,33 @@ function profileGoneOption(routine) {
 function editorFor(routine) {
   const preset = PRESETS.find((each) => each.kind === routine.schedule.kind) ?? PRESETS[0];
   const form = el("div", { class: "editor" });
-  const name = el("input", { name: "name", value: routine.name, placeholder: "Check the e2e results", "aria-label": "Name" });
-  const profile = el(
-    "select",
-    { name: "profile", "aria-label": "Profile" },
-    profileGoneOption(routine),
-    ...state.profiles.map((each) => el("option", { value: each.id, selected: each.id === routine.profile.id }, `${each.name} · ${each.agent}`)),
-  );
-  const choices = choicesOf(routine, profile);
-  const what = el("textarea", { name: "what", placeholder: "What the agent should do", rows: 3 });
+  const name = el("input", { name: "name", value: routine.name, placeholder: inRoom ? "Daily standup check" : "Check the e2e results", "aria-label": "Name" });
+  const profile = inRoom
+    ? null
+    : el(
+        "select",
+        { name: "profile", "aria-label": "Profile" },
+        profileGoneOption(routine),
+        ...state.profiles.map((each) => el("option", { value: each.id, selected: each.id === routine.profile.id }, `${each.name} · ${each.agent}`)),
+      );
+  const choices = inRoom ? null : choicesOf(routine, profile);
+  const selectedAgentIds = new Set((routine.agents ?? []).map(({ id }) => id));
+  const roomAgents = state.agents ?? [];
+  const agentChips = inRoom
+    ? roomAgents.map((agent) =>
+        choice("checkbox", "agent", agent.id, selectedAgentIds.has(agent.id), agent.brought && !agent.here ? `@${agent.name} (offline)` : `@${agent.name}`, "day agent-chip"),
+      )
+    : [];
+  const what = el("textarea", { name: "what", placeholder: inRoom ? "What the agent should do, or the message to post" : "What the agent should do", rows: 3 });
   what.value = routine.what;
-  const outcome = el("textarea", { name: "outcome", placeholder: "What you want to see when it ends", rows: 2 });
+  const outcome = el("textarea", { name: "outcome", placeholder: inRoom ? "What the room should see when it ends" : "What you want to see when it ends", rows: 2 });
   outcome.value = routine.outcome;
+  const outcomeField = el("label", { class: "field" }, el("span", { text: "End result" }), outcome);
+  const syncOutcomeVisibility = () => {
+    if (!inRoom) return;
+    outcomeField.hidden = form.querySelectorAll('[name="agent"]:checked').length === 0;
+  };
+  for (const chip of agentChips) chip.firstChild.addEventListener("change", syncOutcomeVisibility);
 
   const presets = el("div", { class: "presets", role: "radiogroup", "aria-label": "How often" }, ...PRESETS.map((each) => choice("radio", "preset", each.kind, each.kind === preset.kind, each.label)));
   const time = el("input", { type: "time", name: "time", value: routine.schedule.time ?? "09:00", "aria-label": "At" });
@@ -525,35 +582,81 @@ function editorFor(routine) {
     editing = null;
     draw();
   };
-  const save = () =>
-    send({
-      kind: "save",
-      routine: { ...routine, name: name.value.trim(), profile: { ...routine.profile, id: profile.value }, ...choices.read(), what: what.value.trim(), outcome: outcome.value.trim(), schedule: scheduleFrom(form) },
-    }).then((saved) => {
+  const save = () => {
+    const payload = inRoom
+      ? {
+          ...routine,
+          name: name.value.trim(),
+          agents: [...form.querySelectorAll('[name="agent"]:checked')].map((box) => {
+            const found = roomAgents.find((each) => each.id === box.value);
+            return { id: box.value, name: found?.name ?? "" };
+          }),
+          what: what.value.trim(),
+          outcome: outcome.value.trim(),
+          schedule: scheduleFrom(form),
+        }
+      : {
+          ...routine,
+          name: name.value.trim(),
+          profile: { ...routine.profile, id: profile.value },
+          ...choices.read(),
+          what: what.value.trim(),
+          outcome: outcome.value.trim(),
+          schedule: scheduleFrom(form),
+        };
+    return send({ kind: "save", routine: payload }).then((saved) => {
       if (!saved) return;
       routineSaved = saved.id;
       close();
     });
+  };
   form.addEventListener("keydown", (event) => {
     if (event.key === "Escape") close();
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) save();
   });
 
-  form.append(
-    el("div", { class: "pair" }, el("label", { class: "field" }, el("span", { text: "Name" }), name), el("label", { class: "field" }, el("span", { text: "Runs on" }), profile)),
-    ...choices.nodes,
-    el("label", { class: "field" }, el("span", { text: "What to do" }), what),
-    el("label", { class: "field" }, el("span", { text: "End result" }), outcome),
-    el("div", { class: "field" }, el("span", { text: "When" }), presets, detail),
-    previewLine,
-    el(
-      "div",
-      { class: "buttons" },
-      el("button", { class: "btn primary", type: "button", onclick: save }, "Save routine"),
-      el("button", { class: "btn", type: "button", onclick: close }, "Cancel"),
-      el("span", { class: "keys", text: "⌘↩ saves · Esc cancels" }),
-    ),
-  );
+  if (inRoom) {
+    form.append(
+      el("label", { class: "field" }, el("span", { text: "Name" }), name),
+      el(
+        "div",
+        { class: "field" },
+        el("span", { text: "Tag agents" }),
+        agentChips.length > 0
+          ? el("div", { class: "day-chips" }, ...agentChips)
+          : el("p", { class: "hint", text: "No agents are in this room yet — this routine will post a plain scheduled message." }),
+        agentChips.length > 0 ? el("p", { class: "hint", text: "Leave unchecked to post a scheduled reminder without tagging an agent." }) : null,
+      ),
+      el("label", { class: "field" }, el("span", { text: "What to do" }), what),
+      outcomeField,
+      el("div", { class: "field" }, el("span", { text: "When" }), presets, detail),
+      previewLine,
+      el(
+        "div",
+        { class: "buttons" },
+        el("button", { class: "btn primary", type: "button", onclick: save }, "Save routine"),
+        el("button", { class: "btn", type: "button", onclick: close }, "Cancel"),
+        el("span", { class: "keys", text: "⌘↩ saves · Esc cancels" }),
+      ),
+    );
+    syncOutcomeVisibility();
+  } else {
+    form.append(
+      el("div", { class: "pair" }, el("label", { class: "field" }, el("span", { text: "Name" }), name), el("label", { class: "field" }, el("span", { text: "Runs on" }), profile)),
+      ...choices.nodes,
+      el("label", { class: "field" }, el("span", { text: "What to do" }), what),
+      outcomeField,
+      el("div", { class: "field" }, el("span", { text: "When" }), presets, detail),
+      previewLine,
+      el(
+        "div",
+        { class: "buttons" },
+        el("button", { class: "btn primary", type: "button", onclick: save }, "Save routine"),
+        el("button", { class: "btn", type: "button", onclick: close }, "Cancel"),
+        el("span", { class: "keys", text: "⌘↩ saves · Esc cancels" }),
+      ),
+    );
+  }
   showDetail();
   return el("li", { class: "editing", "data-id": routine.id }, form);
 }
@@ -567,9 +670,18 @@ function openEditor(routine) {
 }
 
 const openBlank = (template = {}) =>
-  send({ kind: "new" }).then((blank) => blank && openEditor({ ...blank, profile: firstProfile() ?? blank.profile, ...template }));
+  send({ kind: "new" }).then(
+    (blank) =>
+      blank &&
+      openEditor(
+        inRoom
+          ? { ...blank, agents: firstAgent() ? [firstAgent()] : [], ...template }
+          : { ...blank, profile: firstProfile() ?? blank.profile, ...template },
+      ),
+  );
 
-const firstProfile = () => state.profiles.slice(0, 1).map(({ id, name }) => ({ id, name }))[0];
+const firstProfile = () => (state.profiles ?? []).slice(0, 1).map(({ id, name }) => ({ id, name }))[0];
+const firstAgent = () => (state.agents ?? []).slice(0, 1).map(({ id, name }) => ({ id, name }))[0];
 
 /**
  * The routines' cards, with the open editor where its routine is, or first for a new one. The editor's node stays in the
@@ -585,19 +697,37 @@ function placeRoutines(moved) {
 }
 
 function drawAdding() {
+  if (readOnly) {
+    if (state.routines.length > 0) return adding.replaceChildren();
+    return adding.replaceChildren(
+      el(
+        "div",
+        { class: "empty-state" },
+        el("div", { class: "orbit", "aria-hidden": "true" }, el("i", { class: "hand" }), el("i", { class: "pin" })),
+        el("p", { class: "empty" }, "No routines are scheduled in this room yet. The room's owner or an approver can add them."),
+      ),
+    );
+  }
   const add = el("button", { class: "btn add", type: "button", onclick: () => openBlank() }, plusIcon(), el("span", { text: "New routine" }));
   if (state.routines.length > 0 || editing) return adding.replaceChildren(...(editing ? [] : [add]));
+  const templates = inRoom ? ROOM_TEMPLATES : TEMPLATES;
   adding.replaceChildren(
     el(
       "div",
       { class: "empty-state" },
       el("div", { class: "orbit", "aria-hidden": "true" }, el("i", { class: "hand" }), el("i", { class: "pin" })),
-      el("p", { class: "empty" }, "Nothing runs here yet. A routine is a prompt, what should come of it, a profile to run on and a time to run at. Start from one of these, or write your own."),
+      el(
+        "p",
+        { class: "empty" },
+        inRoom
+          ? "Nothing runs in this room yet. A routine posts to the room on a schedule, tagging the agents you choose so everyone sees the run. Start from one of these, or write your own."
+          : "Nothing runs here yet. A routine is a prompt, what should come of it, a profile to run on and a time to run at. Start from one of these, or write your own.",
+      ),
     ),
     el(
       "div",
       { class: "templates" },
-      ...TEMPLATES.map((template, index) =>
+      ...templates.map((template, index) =>
         el(
           "button",
           { class: "template", type: "button", style: `--i:${index}`, onclick: () => openBlank(template) },
@@ -623,12 +753,12 @@ function runRow(run, moved) {
     runControl(
       run,
       "div",
-      { class: "run-open", "data-hint": opensConversations && run.conversationId ? "Open its conversation" : null },
+      { class: "run-open", "data-hint": canOpenRun(run) ? openRunHint : null },
       el("i", { class: `status-dot ${run.status}` }),
       el("span", { class: `status ${run.status}`, text: STATUS_WORDS[run.status] ?? run.status }),
       el("span", { class: "run-title", text: run.title }),
       when,
-      opensConversations && run.conversationId ? el("span", { class: "go-to" }, arrowIcon()) : null,
+      canOpenRun(run) ? el("span", { class: "go-to" }, arrowIcon()) : null,
       run.problem ? el("span", { class: "run-problem", text: run.problem }) : null,
     ),
   );
@@ -713,6 +843,7 @@ h1 { font-size: 1.35rem; margin: 0 auto 0 0; letter-spacing: -.015em; }
 .pill { display: inline-flex; align-items: center; gap: .45rem; border-radius: 99px; padding: .2rem .75rem .2rem .6rem; font-size: .92rem; background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
 .pill b { font-weight: 600; }
 .pill.working { background: color-mix(in srgb, var(--ok) 13%, var(--panel)); color: var(--ok); }
+.pill.readonly { background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); }
 .countdown { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--accent); }
 .live { width: .5rem; height: .5rem; border-radius: 50%; background: currentColor; animation: ping 1.8s ease-out infinite; }
 @keyframes ping { from { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent); } to { box-shadow: 0 0 0 .5rem transparent; } }
@@ -771,6 +902,11 @@ button.dot:hover { transform: scale(1.4); z-index: 1; }
 .routine-list > li.flash { animation: flash 1.6s ease-out; }
 @keyframes flash { from { border-color: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 30%, transparent); } }
 .card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .85rem; align-items: start; padding: .8rem .9rem; }
+.card.readonly { grid-template-columns: auto minmax(0, 1fr); }
+.ro-state { width: .6rem; height: .6rem; margin-top: .45rem; border-radius: 50%; background: var(--faint); }
+.ro-state[data-on="true"] { background: var(--ok); }
+.field > .hint { margin: 0; font-size: .82rem; color: var(--faint); }
+.agent-chip span { padding: 0 .7rem; }
 .off .about { opacity: .55; }
 .title-line { display: flex; align-items: baseline; gap: .5rem; flex-wrap: wrap; }
 .about h3 { margin: 0; font-size: 1.07rem; font-weight: 600; letter-spacing: -.01em; }
